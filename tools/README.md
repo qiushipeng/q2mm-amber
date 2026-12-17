@@ -1,10 +1,11 @@
 # `tools/`
 
-This directory has three scripts:
+This directory has four scripts:
 
 | script | purpose |
 |---|---|
 | [`build_tsff.py`](#build_tsffpy-source-resolved-hybrid-force-fields) | Builds the initial TSFF: the re-typed mol2, the frcmod, the LEaP files, and CSV reports of the TS terms to fit. |
+| [`check_min_hessian.py`](#check_min_hessianpy-is-the-minimum-a-true-minimum) | Minimizes the molecule with a fitted frcmod and examines the eigenvalues of the free-atom Hessian at the minimum. |
 | [`compare_qfuerza.py`](#compare_qfuerzapy-select-the-terms-to-fit) | Compares the bond and angle force constants of a frcmod with the `src/qfuerza.py` estimates, and selects the terms for stage 1 and stage 2 of the fit. |
 | [`extract_swarm.py`](#extract_swarmpy-read-a-hybr-history) | Reads the `HYBR` history of a run from `root.log` and from the particle directories. |
 
@@ -397,6 +398,60 @@ keys stay valid.
 
 ---
 
+# `check_min_hessian.py`: is the minimum a true minimum?
+
+`check_min_hessian.py` minimizes the molecule with a fitted frcmod, then
+calculates the Hessian at the minimum. The force field passes when each
+eigenvalue of the free-atom Hessian is finite and positive.
+
+```bash
+source /path/to/AmberClassic/AmberClassic.sh    # nab
+source $AMBERHOME/amber.sh                       # tleap, sander
+python check_min_hessian.py --leap-in MOL.in --log MOL.log --pdb MOL.pdb \
+    --fixed-atoms fixedatoms.txt
+```
+
+| argument | meaning |
+|---|---|
+| `--leap-in` (required) | the tleap input of the fit (`MOL.in`). It must load the fitted frcmod and save `calc/prmtop` and `calc/inpcrd`. |
+| `--log` (required) | the Gaussian log of the QM reference. The script reads the dielectric constant from it. |
+| `--pdb` (required) | the pdb of the molecule, for nab |
+| `--fixed-atoms` | the `FXATM` file: one 1-based atom index on each line. sander restrains these atoms, and the eigenvalues leave them out. |
+| `--maxcyc` | the largest number of sander cycles. The default is 20000. |
+| `--drms` | the RMS gradient at which sander stops, in kcal/mol/Å. The default is 1e-4. |
+| `--rms-limit` | the largest RMS gradient that the script accepts, from sander and from nab. The default is 1e-3. |
+
+The script does these steps in the directory of `--leap-in`:
+
+1. It runs tleap.
+2. It minimizes with sander. It stops if sander crashed, stopped at
+   `--maxcyc`, or ended with an RMS gradient above `--rms-limit`.
+3. It writes the minimized coordinates in the format that nab's `getxyz()`
+   reads. (`getxyz()` reads an Amber restart file as wrong coordinates, and
+   gives no error.) A nab program writes the gradient at these coordinates,
+   then the mass-weighted Hessian (`calc/hessian.mat`, from the patched
+   `nmode`). The script stops if the RMS gradient of the free atoms is above
+   `--rms-limit`. This check also shows that the GB settings of nab agree
+   with those of sander.
+4. It takes the free-atom block of the Hessian and removes the rigid motions
+   that the fixed atoms do not stop: 3 translations and 3 rotations for no
+   fixed atom, 3 rotations for one, 1 rotation for collinear fixed atoms, and
+   none for 3 or more fixed atoms that are not collinear. Then it prints the
+   lowest 10 eigenvalues and their frequencies.
+
+| exit status | last line | meaning |
+|---|---|---|
+| 0 | `MINIMUM` | each eigenvalue is finite and positive |
+| 1 | `NOT A MINIMUM` | one or more eigenvalues are 0 or negative |
+| 2 | `FAILED: ...` | a step failed, or the Hessian or its eigenvalues are not finite. The message gives the reason and the file to examine. |
+
+The program output goes to `check_min_hessian.log`, next to the leap input.
+The new files are `calc/check_min.*` and `calc/check_hessian*`. The script
+also writes `calc/prmtop`, `calc/inpcrd` and `calc/hessian.mat`. Thus do not
+run it in the directory of a fit that is running.
+
+---
+
 # `compare_qfuerza.py`: select the terms to fit
 
 `compare_qfuerza.py` compares the bond and angle force constants of a frcmod
@@ -409,7 +464,7 @@ for the `PARM` file of each stage.
 | stage | fit | terms (default criteria) |
 |---|---|---|
 | 1 | unmodified eigenmatrix: `RDAT -geigz MOL.log`, `CDAT -ageig` | all custom-type terms |
-| 2 | modified Hessian: `RDAT -gh MOL.log -i 4500`, `CDAT -ah` | the custom-type terms whose inverted and raw estimates differ by 1 mdyn/Å (1 mdyn·Å/rad² for an angle) or more |
+| 2 | modified eigenmode: `RDAT -geigz MOL.log -i 4500`, `CDAT -ageig` | the custom-type terms whose inverted and raw estimates differ by 1 mdyn/Å (1 mdyn·Å/rad² for an angle) or more |
 
 Stage 2 starts from the force field of stage 1. Reset the stage-2 terms to
 their inverted estimates, and fit only these terms. The SI says that these
@@ -457,6 +512,9 @@ python compare_qfuerza.py MOL.frcmod MOL_qf_raw.frcmod MOL_qf_inv.frcmod \
 | `--stage2-units` | the units of `--stage2-min`: `mdyn` (mdyn/Å or mdyn·Å/rad², the default), `frcmod` (kcal/mol/Å² or kcal/mol/rad²) or `percent` (of the inverted estimate). 1 mdyn/Å is 71.97 kcal/mol/Å² in frcmod units. |
 | `--stage2-add TERM ...` | put these terms in stage 2 for all criteria. A term is a frcmod row number, or atom types such as `YC-YH-XC` in either direction. |
 | `--stage2-remove TERM ...` | keep these terms out of stage 2 for all criteria |
+| `-m`, `--mol` | the mol2 of the `qfuerza.py` runs. With `-gl`, it fills the `ts_per_mdyn` column. |
+| `-gl`, `--log` | the Gaussian frequency log of the TS. Give `-m` and `-gl` together. |
+| `--modes` | where QM mode 1 comes from: `printed` (the default) or `archive`. Use the `--modes` of the `RDAT -geigz` and `CDAT -ageig` lines in `loop.in`. |
 | `-o`, `--out` | the output CSV. The default is standard output. |
 
 The default criteria are the constants `STAGE1_MIN`, `STAGE2_MIN` and
@@ -472,9 +530,10 @@ The output has one line for each bond and angle force constant:
 | `qfuerza_raw`, `qfuerza_inv` | the two estimates. A cell is empty if `qfuerza.py` kept the input value. |
 | `change_%` | \|estimate − current\| / current × 100, with the inverted estimate if given: the stage-1 criterion |
 | `inv_raw_mdyn`, `inv_raw_%` | \|inverted − raw\| in mdyn/Å or mdyn·Å/rad², and in percent of the inverted estimate: the stage-2 criterion |
+| `ts_per_mdyn` | only with `-m` and `-gl`: the change of `C_11`, the MM curvature along QM mode 1 in kJ/mol/Å²/amu, when the force constant changes by 1 mdyn/Å or 1 mdyn·Å/rad². No criterion uses it. |
 | `custom` | `yes` if the term has a custom type |
 | `stage1`, `stage2` | `yes`, `no` or `CHECK` |
-| `note` | why an estimate is missing, or which option added or removed the term |
+| `note` | why an estimate is missing, or which option added or removed the term. With `-m` and `-gl`, also `no mol2 interaction` (`ts_per_mdyn` is empty) or `linear angle skipped` (the value leaves out a linear angle). |
 
 The script marks each term with these rules:
 
@@ -496,6 +555,46 @@ stage-2 rows to standard error.
 The criteria do not know the reaction coordinate. Examine the terms just
 below the stage-2 limit, for example the angle at a transferring atom. Use
 `--stage2-add` to put such a term in stage 2.
+
+The `ts_per_mdyn` column helps to find these terms. `RDAT -geigz -i 4500`
+adds one datum to the stage-1 data: `C_11`, the MM curvature along QM
+mode 1 (the TS mode). The column gives the change of `C_11` when the force
+constant of a term changes by 1 mdyn/Å or 1 mdyn·Å/rad². The script also
+writes to standard error the 5 custom-type terms outside stage 2 that have
+the largest values. Give the mol2 and the Gaussian log of the `qfuerza.py`
+runs:
+
+```bash
+python compare_qfuerza.py MOL.frcmod MOL_qf_raw.frcmod MOL_qf_inv.frcmod \
+    -a MOL_atom_report.csv -m MOL.mol2 -gl MOL.log -o MOL_selection.csv
+```
+
+If a custom-type term has a QFUERZA estimate but no interaction in the `-m`
+mol2, the script writes a warning to standard error. A `.leap.mol2` gives
+this warning, because it leaves out the forming TS bond. In `HT1_SVP_GAS`,
+`HT1.leap.mol2` gives it for 5 terms: `AC-HT` and the 4 angles that contain
+it.
+
+For scale: the `-i 4500` target of `C_11` is 4500 kJ/mol/Å²/amu. In
+`HT1_SVP_GAS`, the column is 312.2 for `AC-HT`, 270.9 for `DC-HT` and 65.5
+for `HD-DC-HT`. It is less than 9 for each custom-type term outside stage 2.
+
+Mode 1 comes from `calculate.reference_modes`, the modes that `CDAT -ageig`
+projects on. Thus the script stops when the mol2 and the modes are in
+different frames, as `-ageig` does. It also stops when mode 1 of the log is
+not imaginary. The value is 2 (b·d)², summed over the bonds or angles of
+the term in the mol2. Here b is the Wilson B row of the bond or angle, and
+d is mode 1 as a Cartesian displacement. The value has three small errors:
+
+* It leaves out the term 2 (q − q0) dᵀ(∂²q/∂x²)d, so it is never negative.
+  In `HT1_SVP_GAS`, this term changes no custom-type value of 1 or more by
+  more than 0.1 %.
+* It uses the isotope masses of `co.MASSES`. nab uses the prmtop masses
+  (standard atomic weights), so the `-ageig` value is lower by 0.02–0.08 %
+  for H, C, N and O, by 0.3 % for S and by 1.4 % for Cl.
+* It uses the mol2 coordinates (4 decimals). nab uses the pdb coordinates
+  (3 decimals). In `HT1_SVP_GAS`, a coordinate change of 0.0005 Å changes
+  the value of `HD-DC-HT` by 0.3 %.
 
 ---
 
