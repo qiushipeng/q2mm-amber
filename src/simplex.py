@@ -74,13 +74,17 @@ class Simplex(opt.Optimizer):
             logger.log(20, "  -- More parameters than max_params={}".format(self.max_params))
             if None in [p.d1 for p in self.ff.params]:
                 logger.log(15, "  -- Calculating new parameter derivatives.")
-                ffs = opt.differentiate_ff(self.ff, central=True)
+                ffs, spacings = opt.differentiate_ff(self.ff, central=True,
+                                                     return_spacings=True)
                 for ff in ffs:
                     data = self.calculator.evaluate(ff)
                     ff.score = score.score_data(r_data, data)
                     opt.pretty_ff_results(ff)
-                opt.param_derivs(self.ff, ffs)
-                ffs = opt.extract_forward(ffs)
+                opt.param_derivs(self.ff, ffs, spacings)
+                # Reuse the larger feasible step; a clipped point at the
+                # centre would make the simplex degenerate at an upper bound.
+                ffs = [ffs[2 * i] if a >= b else ffs[2 * i + 1]
+                       for i, (a, b) in enumerate(spacings)]
             else:
                 logger.log(15, "  -- Reusing existing parameter derivatives.")
                 ffs = opt.differentiate_ff(self.ff, central=False)
@@ -97,11 +101,14 @@ class Simplex(opt.Optimizer):
             ff_copy = copy.deepcopy(self.ff)
             ff_copy.params = [p for p in self.ff.params
                               if p.ff_row in ff_rows and p.ff_col in ff_cols]
+            # The last derivative evaluation may have perturbed a parameter
+            # outside this subset. Restore it before evaluating reduced FFs.
+            self.calculator.update_ff(self.ff)
         else:
             self.new_ffs = opt.differentiate_ff(self.ff, central=False)
             ff_copy = copy.deepcopy(self.ff)
 
-        # ensure all forward-differentiated FFs are scored
+        # ensure all initial simplex vertices are scored
         for ff in self.new_ffs:
             if ff.score is None:
                 data = self.calculator.evaluate(ff)
@@ -137,7 +144,8 @@ class Simplex(opt.Optimizer):
                 score_diff_sum = sum(x.score - self.new_ffs[-1].score
                                      for x in self.new_ffs[:-1])
                 if score_diff_sum == 0.0:
-                    raise opt.OptError("No difference between FF scores. Exiting simplex.")
+                    logger.log(20, "No difference between FF scores. Exiting simplex.")
+                    break
 
             for i in range(len(last_best_ff.params)):
                 if self.do_weighted_reflection:
@@ -149,7 +157,9 @@ class Simplex(opt.Optimizer):
                     inv_val = (sum(x.params[i].value for x in self.new_ffs[:-1])
                                / len(self.new_ffs[:-1]))
                 inv_ff.params[i].value = inv_val
-                ref_ff.params[i].value = 2 * inv_val - self.new_ffs[-1].params[i].value
+                lo, hi = ref_ff.params[i].allowed_range
+                ref_val = 2 * inv_val - self.new_ffs[-1].params[i].value
+                ref_ff.params[i].value = min(max(ref_val, lo), hi)
 
             data = self.calculator.evaluate(ref_ff)
             ref_ff.score = score.score_data(r_data, data)
@@ -161,9 +171,11 @@ class Simplex(opt.Optimizer):
                 exp_ff.method = "EXPANSION"
                 exp_ff.params = copy.deepcopy(last_best_ff.params)
                 for i in range(len(last_best_ff.params)):
-                    exp_ff.params[i].value = (
+                    lo, hi = exp_ff.params[i].allowed_range
+                    exp_val = (
                         3 * inv_ff.params[i].value
                         - 2 * self.new_ffs[-1].params[i].value)
+                    exp_ff.params[i].value = min(max(exp_val, lo), hi)
                 data = self.calculator.evaluate(exp_ff)
                 exp_ff.score = score.score_data(r_data, data)
                 opt.pretty_ff_results(exp_ff)
@@ -188,7 +200,8 @@ class Simplex(opt.Optimizer):
                     else:
                         con_val = ((3 * inv_ff.params[i].value
                                     - self.new_ffs[-1].params[i].value) / 2)
-                    con_ff.params[i].value = con_val
+                    lo, hi = con_ff.params[i].allowed_range
+                    con_ff.params[i].value = min(max(con_val, lo), hi)
                 data = self.calculator.evaluate(con_ff)
                 con_ff.score = score.score_data(r_data, data)
                 opt.pretty_ff_results(con_ff)
@@ -239,9 +252,12 @@ class Simplex(opt.Optimizer):
 
 
 def calc_simp_var(params):
-    """Compute simp_var = d2 / d1**2 for each parameter."""
+    """Compute simp_var = d2 / d1**2 for each parameter (inf, chosen last, without both)."""
     for p in params:
-        p.simp_var = p.d2 / (p.d1 ** 2.0)
+        if p.d1 is None or p.d1 == 0.0 or p.d2 is None:
+            p.simp_var = float("inf")
+        else:
+            p.simp_var = p.d2 / (p.d1 ** 2.0)
 
 
 def select_simp_params_on_derivs(params, max_params=10):

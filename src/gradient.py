@@ -39,13 +39,105 @@ logging.config.dictConfig(co.LOG_SETTINGS)
 logger = logging.getLogger(__file__)
 
 
-def _score_weight(r, c):
-    # Return the weight that score.compare_data actually applies to this
-    # datum pair, so the optimizer's Jacobian and residual are built with
-    # the same weights it is judged by. For typ='h' the score uses the
-    # CALCULATED side's weight (Amber int_wht distance weights); every
-    # other type uses the REFERENCE side's weight.
-    return c.wht if c.typ == "h" else r.wht
+def _wrap_deg(d):
+    """Signed angle difference, wrapped into [-180, 180)."""
+    return (d + 180.0) % 360.0 - 180.0
+
+
+def residual_terms(r_dict, c_dict):
+    """
+    The weighted residual vector of the score, from score._matched_terms:
+    one element w * d per matched data point, with w = weight / sqrt(norm)
+    (the weight and normalization score.compare_data applies, FXATM mask
+    included) and d = x_r - x_c (wrapped into [-180, 180) for torsions), so
+    that its squared norm is score.compare_data(r_dict, c_dict).
+
+    Returns (labels, whts, ref_vals, calc_vals, resid): the par_diff header
+    rows, in par_diff column order (types sorted, data in r_dict order), and
+    resid as a column vector. Raises opt.OptError when the data are
+    incomplete.
+    """
+    terms = score._matched_terms(r_dict, c_dict)
+    if terms is None:
+        raise opt.OptError("Incomplete initial data; GRAD cannot build the residual vector.")
+    labels, whts, ref_vals, calc_vals, resid = [], [], [], [], []
+    for pairs in terms.values():
+        for r, c, _, wht, norm in pairs:
+            d = r.val - c.val
+            if c.typ == "t":
+                d = _wrap_deg(d)
+            w = wht / np.sqrt(norm)
+            labels.append(r.lbl)
+            whts.append(w)
+            ref_vals.append(r.val)
+            calc_vals.append(c.val)
+            resid.append(w * d)
+    return labels, whts, ref_vals, calc_vals, np.asarray(resid, dtype=float).reshape(-1, 1)
+
+
+def _score_and_values(ref_data, data, counts, n_columns):
+    """
+    Score one evaluated force field as score.compare_data does and return
+    (score, values), `values` being its calculated data in par_diff column
+    order. Returns None when the evaluation failed or lost data: `data` is
+    empty, the count of a data type differs from `counts` (the start point's
+    counts before trimming, since trim_data drops an unmatched torsion from
+    the reference side too), or fewer than `n_columns` points match. Builds
+    fresh dicts, so the caller's trimmed dicts are never changed.
+    """
+    if not data:
+        return None
+    c_dict = score.data_by_type(data)
+    if {typ: len(v) for typ, v in c_dict.items()} != counts:
+        return None
+    r_dict, c_dict = score.trim_data(score.data_by_type(ref_data), c_dict)
+    terms = score._matched_terms(r_dict, c_dict)
+    if terms is None:
+        return None
+    pairs = [pair for typ_pairs in terms.values() for pair in typ_pairs]
+    if len(pairs) != n_columns:
+        return None
+    total = 0.0
+    for _, _, diff, wht, norm in pairs:
+        total += (wht ** 2 * diff ** 2) / norm
+    return total, [c.val for _, c, _, _, _ in pairs]
+
+
+# --- Parallel GRAD support -------------------------------------------------
+# Calculator.evaluate_many scores each force field inside the worker that ran
+# it, through a module-level (picklable) reducer. Gradient.run sets
+# _SCORE_ARGS = (ref_data, counts, n_columns) before it calls evaluate_many;
+# on Linux fork, the workers inherit it.
+_SCORE_ARGS = None
+
+
+def _score_task(data):
+    """Reducer for Calculator.evaluate_many: one force field's data -> _score_and_values."""
+    ref_data, counts, n_columns = _SCORE_ARGS
+    return _score_and_values(ref_data, data, counts, n_columns)
+
+
+def _spacing_path(par_file):
+    return os.path.splitext(par_file)[0] + "_spacing.csv"
+
+
+def write_spacings(par_file, spacings):
+    """Write each parameter's difference spacings (a, b), in step units, next to `par_file`."""
+    with open(_spacing_path(par_file), "w") as f:
+        writer = csv.writer(f)
+        writer.writerow(["index", "a", "b"])
+        for i, (a, b) in enumerate(spacings):
+            writer.writerow([i, a, b])
+
+
+def read_spacings(par_file):
+    """The spacings written by write_spacings, or None if `par_file` has none."""
+    path = _spacing_path(par_file)
+    if not os.path.isfile(path):
+        return None
+    with open(path) as f:
+        rows = list(csv.reader(f))[1:]
+    return [(float(a), float(b)) for _, a, b in rows]
 
 
 class Gradient(opt.Optimizer):
@@ -66,13 +158,17 @@ class Gradient(opt.Optimizer):
         [min(cutoffs), max(cutoffs)].
     *_factors : list[float] or None
         Method-specific damping/regularisation strengths.
+    n_processes : int
+        Parallel evaluations of the differentiated and trial force fields
+        (Calculator.evaluate_many); 1 (default) evaluates them in turn.
     """
 
     def __init__(self, direc=None, ff=None, ff_lines=None,
-                 args_ff=None, args_ref=None, calculator=None):
+                 args_ff=None, args_ref=None, calculator=None, n_processes=1):
         super(Gradient, self).__init__(
             direc=direc, ff=ff, ff_lines=ff_lines,
             args_ff=args_ff, args_ref=args_ref, calculator=calculator)
+        self.n_processes = n_processes
 
         # method enables
         self.do_lstsq = False
@@ -121,6 +217,8 @@ class Gradient(opt.Optimizer):
 
         r_dict = score.data_by_type(ref_data)
         c_dict = score.data_by_type(self.ff.data)
+        # every later evaluation must give these counts (before trimming)
+        counts = {typ: len(v) for typ, v in c_dict.items()}
         r_dict, c_dict = score.trim_data(r_dict, c_dict)
         # Stamp weights on both sides so the optimizer can read the same
         # per-datum weight that scoring uses. import_weights only fills
@@ -132,14 +230,27 @@ class Gradient(opt.Optimizer):
         if self.ff.score is None:
             self.ff.score = score.compare_data(r_dict, c_dict)
 
-        data_types = sorted(r_dict.keys())
+        labels, whts, ref_vals, init_vals, resid = residual_terms(r_dict, c_dict)
+        resid_sq = float(resid.T.dot(resid))
+        current = score.compare_data(r_dict, c_dict)
+        logger.log(20, "  -- Squared residual norm {:.10g}, score {:.10g}.".format(
+            resid_sq, current))
+        if abs(resid_sq - current) > 1e-8 * abs(current):
+            logger.warning("  -- The squared residual norm {} differs from the score {}: "
+                           "GRAD and the score disagree.".format(resid_sq, current))
 
         logger.log(20, "~~ GRADIENT OPTIMIZATION ~~".rjust(79, "~"))
         logger.log(20, "INIT FF SCORE: {}".format(self.ff.score))
         opt.pretty_ff_results(self.ff, level=20)
 
+        # Set before evaluate_many spawns its pool, so forked workers inherit it.
+        global _SCORE_ARGS
+        _SCORE_ARGS = (ref_data, counts, len(labels))
+        pool_dir = os.path.join(self.direc, "grad_particles")
+
         # --- central differentiation -------------------------------------
         logger.log(20, "~~ CENTRAL DIFFERENTIATION ~~".rjust(79, "~"))
+        spacings = None
         if restart:
             par_file = restart
             logger.log(20, "  -- Restarting from {}.".format(par_file))
@@ -154,56 +265,36 @@ class Gradient(opt.Optimizer):
             par_path = os.path.join(self.direc, par_file)
             logger.log(20, "  -- Generating {}.".format(par_path))
 
-            f = open(par_path, "w")
-            csv_writer = csv.writer(f)
-            writerows = [[], [], [], []]
-            for dt in data_types:
-                writerows[0].extend([x.lbl for x in r_dict[dt]])
-                # Row 1 = weights the Jacobian will use. Use the scoring
-                # weight (c.wht for 'h') so the optimizer and scorer agree.
-                writerows[1].extend([_score_weight(r, c)
-                                     for r, c in zip(r_dict[dt], c_dict[dt])])
-                writerows[2].extend([x.val for x in r_dict[dt]])
-                writerows[3].extend([x.val for x in c_dict[dt]])
-            for row in writerows:
-                csv_writer.writerow(row)
-
             logger.log(20, "~~ DIFFERENTIATING PARAMETERS ~~".rjust(79, "~"))
-            ffs = opt.differentiate_ff(self.ff)
+            ffs, spacings = opt.differentiate_ff(self.ff, return_spacings=True)
+            write_spacings(par_path, spacings)
             logger.log(20, "~~ SCORING DIFFERENTIATED PARAMETERS ~~".rjust(79, "~"))
-            for ff in ffs:
-                logger.log(20, "  -- Calculating {}.".format(ff))
-                data = self.calculator.evaluate(ff)
-                c_data = score.data_by_type(data)
-                r_dict, c_data = score.trim_data(r_dict, c_data)
-                ff.score = score.compare_data(r_dict, c_data)
-                opt.pretty_ff_results(ff)
-                row = []
-                for dt in data_types:
-                    row.extend([x.val for x in c_data[dt]])
-                csv_writer.writerow(row)
-            f.close()
-            opt.param_derivs(self.ff, ffs)
+            results = self.calculator.evaluate_many(
+                ffs, reducer=_score_task, pool_dir=pool_dir, n_processes=self.n_processes)
+            with open(par_path, "w") as f:
+                csv_writer = csv.writer(f)
+                # rows 0-3: labels, the weights w / sqrt(N) the score applies,
+                # reference values, start values; then one row per difference
+                for row in (labels, whts, ref_vals, init_vals):
+                    csv_writer.writerow(row)
+                for ff, result in zip(ffs, results):
+                    if result is None:
+                        raise opt.OptError("{} failed or lost data; GRAD cannot "
+                                           "differentiate.".format(ff.method))
+                    ff.score, row = result
+                    opt.pretty_ff_results(ff)
+                    csv_writer.writerow(row)
+            opt.param_derivs(self.ff, ffs, spacings)
 
         # --- Jacobian / residual -----------------------------------------
-        ma = vb = jacob = resid = None
+        ma = vb = jacob = None
         if self.do_lstsq or self.do_lagrange or self.do_levenberg or self.do_svd:
             logger.log(20, "~~ JACOBIAN AND RESIDUAL VECTOR ~~".rjust(79, "~"))
-            num_d = sum(len(r_dict[dt]) for dt in r_dict)
-            resid = np.empty((num_d, 1), dtype=float)
-            count = 0
-            for dt in data_types:
-                for r, c in zip(r_dict[dt], c_dict[dt]):
-                    # Use the same weight the scorer applies (c.wht for 'h')
-                    # so the residual the optimizer minimizes matches the
-                    # objective being scored.
-                    resid[count, 0] = _score_weight(r, c) * (r.val - c.val)
-                    count += 1
             logger.log(20, "  -- Residual vector shape: {}".format(resid.shape))
 
             num_p = len(self.ff.params)
-            jacob = np.empty((num_d, num_p), dtype=float)
-            jacob = return_jacobian(jacob, os.path.join(self.direc, par_file))
+            jacob = np.zeros((len(labels), num_p), dtype=float)
+            jacob = return_jacobian(jacob, os.path.join(self.direc, par_file), spacings)
             logger.log(20, "  -- Jacobian shape: {}".format(jacob.shape))
 
             ma = jacob.T.dot(jacob)
@@ -255,11 +346,12 @@ class Gradient(opt.Optimizer):
 
         if self.new_ffs:
             logger.log(20, "~~ EVALUATING TRIAL FF(S) ~~".rjust(79, "~"))
-            for ff in self.new_ffs:
-                data = opt.cal_ff(ff, self.calculator, parent_ff=self.ff)
-                c_data = score.data_by_type(data)
-                r_dict, c_data = score.trim_data(r_dict, c_data)
-                ff.score = score.compare_data(r_dict, c_data)
+            results = self.calculator.evaluate_many(
+                self.new_ffs, reducer=_score_task, pool_dir=pool_dir,
+                n_processes=self.n_processes)
+            for ff, result in zip(self.new_ffs, results):
+                # a failed trial, or one that lost data, is rejected
+                ff.score = float("inf") if result is None else result[0]
                 opt.pretty_ff_results(ff)
             ranked = sorted(self.new_ffs, key=lambda x: x.score)
             best = ranked[0]
@@ -374,15 +466,21 @@ def do_lstsq(ma, vb):
 def do_newton(params):
     changes = []
     for p in params:
-        if p.d1 != 0.0:
-            if p.d2 > 0.00000001:
-                changes.append(-p.d1 / p.d2)
-            else:
-                logger.warning("  -- 2nd derivative of {} is {:.4f}.".format(p, p.d2))
-                logger.warning("  -- 1st derivative of {} is {:.4f}.".format(p, p.d1))
-                changes.append(-1.0 if p.d1 > 0 else 1.0)
+        lo, hi = p.allowed_range
+        if p.d1 == 0.0 or (p.value <= lo and p.d1 > 0) or (p.value >= hi and p.d1 < 0):
+            # no slope, or the descent points out of the range at a bound
+            changes.append(0.0)
+        elif p.d2 is None:
+            logger.warning("  -- 2nd derivative of {} is None (at bound).".format(p))
+            changes.append(-1.0 if p.d1 > 0 else 1.0)
+        elif p.d2 > 0.00000001:
+            changes.append(-p.d1 / p.d2)
         else:
-            raise opt.OptError("1st derivative of {} is 0; skipping NR.".format(p))
+            logger.warning("  -- 2nd derivative of {} is {:.4f}.".format(p, p.d2))
+            logger.warning("  -- 1st derivative of {} is {:.4f}.".format(p, p.d1))
+            changes.append(-1.0 if p.d1 > 0 else 1.0)
+    if all(x == 0.0 for x in changes):
+        raise opt.OptError("No parameter has a usable 1st derivative; skipping NR.")
     return [("NR", changes)]
 
 
@@ -443,13 +541,24 @@ def return_ff(orig_ff, changes, method):
     except data_structs.ParamError as e:
         logger.warning(e)
         return None
+    if all(p.value == q.value for p, q in zip(new_ff.params, orig_ff.params)):
+        logger.warning("  -- {} moves no parameter; trial skipped.".format(method))
+        return None
     return new_ff
 
 
-def return_jacobian(jacob, par_file):
-    """Read par_diff_*.txt and assemble the central-difference Jacobian."""
+def return_jacobian(jacob, par_file, spacings=None):
+    """
+    Read par_diff_*.txt and assemble the central-difference Jacobian, in
+    step units: entry (i, j) is w_i * (y_fwd - y_bwd) / (a + b), with (a, b)
+    parameter j's spacings, from `spacings`, else from the spacing file next
+    to `par_file` (write_spacings), else (1, 1). Torsion differences (labels
+    starting with t_) are wrapped into [-180, 180).
+    """
+    if spacings is None:
+        spacings = read_spacings(par_file)
     with open(par_file, "r") as f:
-        f.readline()  # labels
+        labels = next(csv.reader([f.readline()]))
         whts = [float(x) for x in f.readline().split(",")]
         f.readline()  # reference values
         f.readline()  # original values
@@ -459,11 +568,14 @@ def return_jacobian(jacob, par_file):
             l2 = f.readline()
             if not l2:
                 break
+            a, b = spacings[ff_ind] if spacings else (1.0, 1.0)
             inc_data = list(map(float, l1.split(",")))
             dec_data = list(map(float, l2.split(",")))
             for data_ind, (inc, dec) in enumerate(zip(inc_data, dec_data)):
-                dydp = (inc - dec) / 2.0
-                jacob[data_ind, ff_ind] = whts[data_ind] * dydp
+                dy = inc - dec
+                if labels[data_ind].startswith("t_"):
+                    dy = _wrap_deg(dy)
+                jacob[data_ind, ff_ind] = whts[data_ind] * dy / (a + b)
             ff_ind += 1
     return jacob
 
@@ -478,10 +590,11 @@ def solver(ma, vb):
 
 
 def update_params(params, changes):
-    """Increment parameter values by scaled changes."""
+    """Increment parameter values by scaled changes, clipped to their allowed ranges."""
     try:
         for p, change in zip(params, changes):
-            p.value += change * p.step
+            lo, hi = p.allowed_range
+            p.value = min(max(p.value + change * p.step, lo), hi)
     except data_structs.ParamError as e:
         logger.warning(str(e))
         raise

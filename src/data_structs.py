@@ -946,11 +946,11 @@ class ParamError(Exception):
     pass
 
 
-class ParamFE(Exception):
+class ParamFE(ParamError):
     pass
 
 
-class ParamBE(Exception):
+class ParamBE(ParamError):
     pass
 
 

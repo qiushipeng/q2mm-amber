@@ -149,14 +149,18 @@ def calculate_radius(changes):
     return float(np.sqrt(sum(x ** 2 for x in changes)))
 
 
-def differentiate_params(params, central=True):
+def differentiate_params(params, central=True, return_spacings=False):
     """
     Build perturbed parameter sets around each parameter in `params`.
 
-    For central differentiation each parameter contributes two sets
-    (forward and backward); forward-only contributes one. Step size
-    self-adjusts if a step would push a parameter out of its allowed
-    range.
+    With v = param.value, h = param.step and [lo, hi] = param.allowed_range,
+    central differentiation gives each parameter two sets, at
+    min(v + h, hi) (forward) and max(v - h, lo) (backward), and the
+    spacings (a, b) of these points in step units: (1, 1) unless a bound is
+    less than one step away. Forward-only gives one set, at v + h, or at
+    max(v - h, lo) when v + h passes hi, and the signed spacing of that
+    point. param.step is never changed. With return_spacings, returns
+    (param_sets, spacings).
     """
     if central:
         logger.log(20, "~~ CENTRAL DIFFERENTIATION ON {} PARAMS ~~".format(
@@ -166,59 +170,40 @@ def differentiate_params(params, central=True):
             len(params)).rjust(79, "~"))
 
     param_sets = []
+    spacings = []
     for i, param in enumerate(params):
-        while True:
-            original_value = float(param.value)
-            forward_params = copy.deepcopy(params)
-            backward_params = copy.deepcopy(params) if central else None
-            try:
-                ori_step = float(param.step)
-                forward_params[i].value = original_value + ori_step
-                if central:
-                    backward_params[i].value = original_value - ori_step
-            except data_structs.ParamFE as e:
-                logger.warning(str(e))
-                forward_params[i].value = forward_params[i].allowed_range[1]
-                param.step = param.step / 2.0
-                if central:
-                    backward_params[i].value = original_value - ori_step
-                param_sets.append(forward_params)
-                if central:
-                    param_sets.append(backward_params)
-                break
-            except data_structs.ParamBE as e:
-                logger.warning(str(e))
-                backward_params[i].value = backward_params[i].allowed_range[0]
-                param.step = param.step / 2.0
-                param_sets.append(forward_params)
-                if central:
-                    param_sets.append(backward_params)
-                break
-            except data_structs.ParamError as e:
-                logger.warning(str(e))
-                old_step = param.step
-                upper = abs(param.value - max(param.allowed_range))
-                lower = abs(param.value - min(param.allowed_range))
-                param.step = min(upper, lower) * 0.1
-                logger.warning("  -- Changed step size of {} from {} to {}.".format(
-                    param, old_step, param.step))
-            else:
-                param_sets.append(forward_params)
-                if central:
-                    param_sets.append(backward_params)
-                break
+        v = float(param.value)
+        h = float(param.step)
+        lo, hi = param.allowed_range
+        if not (h > 0 and lo < hi):
+            raise OptError("Cannot differentiate {}: step {}, range ({}, {}).".format(
+                param, h, lo, hi))
+        if central:
+            values = [min(v + h, hi), max(v - h, lo)]
+            spacings.append((1.0 if v + h <= hi else (hi - v) / h,
+                             1.0 if v - h >= lo else (v - lo) / h))
+        else:
+            values = [v + h if v + h <= hi else max(v - h, lo)]
+            spacings.append(1.0 if v + h <= hi else (values[0] - v) / h)
+        for value in values:
+            new_params = copy.deepcopy(params)
+            new_params[i].value = value
+            param_sets.append(new_params)
     logger.log(20, "  -- Generated {} differentiated parameter sets.".format(
         len(param_sets)))
+    if return_spacings:
+        return param_sets, spacings
     return param_sets
 
 
-def differentiate_ff(ff, central=True):
+def differentiate_ff(ff, central=True, return_spacings=False):
     """
     Like differentiate_params but returns a list of FF objects, each
     with its `method` attribute marking which parameter was perturbed
-    and in which direction.
+    and in which direction. With return_spacings, returns (ffs, spacings).
     """
-    param_sets = differentiate_params(ff.params, central=central)
+    param_sets, spacings = differentiate_params(ff.params, central=central,
+                                                return_spacings=True)
     ffs = []
     for i, param_set in enumerate(param_sets):
         new_ff = ff.__class__()
@@ -232,6 +217,8 @@ def differentiate_ff(ff, central=True):
             else:
                 new_ff.method = "FORWARD {}".format(param_set[i])
         ffs.append(new_ff)
+    if return_spacings:
+        return ffs, spacings
     return ffs
 
 
@@ -261,16 +248,24 @@ def cal_ff(ff, calculator, parent_ff=None, store_data=False):
     return data
 
 
-def param_derivs(ff, ffs):
+def param_derivs(ff, ffs, spacings=None):
     """
     Use scored pairs of forward/backward FFs to populate ff.params[i].d1
     and ff.params[i].d2 (1st and 2nd numerical derivatives of the
-    objective function wrt each parameter).
+    objective function wrt each parameter, in step units). `spacings`
+    holds each parameter's (a, b) from differentiate_ff (default (1, 1)).
+    d2 is None at a bound, where one difference point is the centre itself
+    (a or b is 0).
     """
     for i in range(0, len(ffs), 2):
         idx = i // 2
-        ff.params[idx].d1 = (ffs[i].score - ffs[i + 1].score) * 0.5
-        ff.params[idx].d2 = ffs[i].score + ffs[i + 1].score - 2 * ff.score
+        a, b = spacings[idx] if spacings else (1.0, 1.0)
+        f_fwd, f_bwd, f0 = ffs[i].score, ffs[i + 1].score, ff.score
+        ff.params[idx].d1 = (f_fwd - f_bwd) / (a + b)
+        if a > 0 and b > 0:
+            ff.params[idx].d2 = 2.0 * ((f_fwd - f0) / a + (f_bwd - f0) / b) / (a + b)
+        else:
+            ff.params[idx].d2 = None
     pretty_derivs(ff.params)
 
 
@@ -474,9 +469,11 @@ class SwarmOptimizer(Optimizer):
             if p.ptype in ("af", "bf"):
                 deviations.append(0.125 if self.tight_spread else 1.0)
             elif p.ptype == "ae":
-                deviations.append(15.0)
+                deviations.append(min(3.0, 0.25 * (ub[-1] - lb[-1]))
+                                  if self.tight_spread else 15.0)
             elif p.ptype == "be":
-                deviations.append(0.5)
+                deviations.append(min(0.03, 0.25 * (ub[-1] - lb[-1]))
+                                  if self.tight_spread else 0.5)
             elif p.ptype == "df":
                 deviations.append(5.0)
             else:
@@ -556,6 +553,7 @@ class SwarmOptimizer(Optimizer):
 
         # build the best FF
         self.best_ff = copy.deepcopy(self.ff)
+        self.best_ff.data = None    # the workers return only scores, not data
         self.best_ff.set_param_values(best_x)
         self.best_ff.score = best_y
         self.best_ff.method = "HYBRID"

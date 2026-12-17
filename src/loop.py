@@ -300,18 +300,23 @@ class Loop(object):
             out = os.path.join(self.direc, cols[cols.index("-o") + 1])
         if "-p" in cols:
             do_print = True
+        if self.ff.data is None:
+            # e.g. after HYBR, whose improved force field carries no data
+            self.ff.data = self._get_calculator().evaluate(self.ff)
         self.ff.score = score.score_data(
             self.ref_data, self.ff.data, output=out, doprint=do_print)
         logger.log(20, "COMP score: {}".format(self.ff.score))
 
     def _handle_grad(self, cols):
         import gradient
+        n_processes, tokens = parse_grad_options(cols[1:])
         grad = gradient.Gradient(
             direc=self.direc, ff=self.ff,
             ff_lines=self.ff.lines, args_ff=self.args_ff,
             args_ref=self.args_ref, calculator=self._get_calculator(),
+            n_processes=n_processes,
         )
-        for opt_token in cols[1:]:
+        for opt_token in tokens:
             _apply_method_token(grad, opt_token)
         self.ff = grad.run(ref_data=self.ref_data)
 
@@ -450,6 +455,26 @@ def parse_lsq_options(tokens):
 # ---------------------------------------------------------------------------
 # GRAD command option parsing
 # ---------------------------------------------------------------------------
+
+class _GradOptionParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError("GRAD: {}".format(message))
+
+
+def parse_grad_options(tokens):
+    """
+    Split the GRAD tokens into "--n_processes N" (default 1, serial) and
+    the method tokens such as "lagrange=True,factor=[0.01/0.1]", returned
+    as (n_processes, method_tokens). Any other "--" option is an error.
+    """
+    parser = _GradOptionParser(prog="GRAD", add_help=False)
+    parser.add_argument("--n_processes", type=int, default=1)
+    opts, rest = parser.parse_known_args(tokens)
+    unknown = [t for t in rest if t.startswith("-")]
+    if unknown:
+        raise ValueError("GRAD: unrecognised option(s) {}".format(" ".join(unknown)))
+    return opts.n_processes, rest
+
 
 def _parse_value_list(s):
     """Parse a substring like "[1./10.]" into [1.0, 10.0]."""

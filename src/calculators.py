@@ -217,8 +217,9 @@ def _all_subclasses(cls):
 
 # The Amber command vocabulary: the CDAT flags without the leading "-".
 #   command -> (datum type, minimize, geometry, hessian)
-# minimize: sander minimization (maxcyc 700) before measuring, else a single
-# point (maxcyc 0). geometry: measure bonds/angles/torsions with cpptraj.
+# minimize: sander minimization before measuring (maxcyc 20000 for the
+# MIN_DATA_COMMANDS below, 700 otherwise), else a single point (maxcyc 0).
+# geometry: measure bonds/angles/torsions with cpptraj.
 # hessian: nab/nmode Hessian at the mol2 geometry. "ageig" is that Hessian
 # projected on the reference normal modes (eigenmode fitting; needs the
 # calculator's `eigenvectors`). gather_results emits data in this table's
@@ -237,6 +238,44 @@ AMBER_COMMANDS = OrderedDict([
     ("aa",   ("a",   False, True,  False)),
     ("at",   ("t",   False, True,  False)),
 ])
+
+# The commands whose data come from the minimized structure or energy. "ah"
+# and "ageig" minimize too, but take their Hessian at the mol2 geometry.
+MIN_DATA_COMMANDS = ("abo", "aao", "ato", "aeo", "ae1o")
+
+SANDER_CAP_MESSAGE = "Maximum number of minimization cycles reached"
+
+
+def read_sander_final(path):
+    """
+    How a sander minimization output ends: (bomb, capped, final), i.e. a
+    SANDER BOMB, the maxcyc message, and (ENERGY, RMS, GMAX) of the FINAL
+    RESULTS row (NaN where a field is not a number, such as Fortran's ***),
+    None without one.
+    """
+    if not os.path.isfile(path):
+        return False, False, None
+    with open(path, "r") as f:
+        lines = f.readlines()
+    bomb = any("SANDER BOMB" in line for line in lines)
+    capped = any(SANDER_CAP_MESSAGE in line for line in lines)
+    start = next((i for i, line in enumerate(lines) if "FINAL RESULTS" in line), None)
+    if start is None:
+        return bomb, capped, None
+    header = next((i for i in range(start, len(lines)) if "NSTEP" in lines[i]), None)
+    row = []
+    if header is not None:
+        row = next((line.split() for line in lines[header + 1:] if line.strip()), [])
+    if len(row) < 4:
+        return bomb, capped, None
+
+    def number(field):
+        try:
+            return float(field)
+        except ValueError:
+            return float("nan")
+
+    return bomb, capped, tuple(number(field) for field in row[1:4])
 
 # Reference-side geometry: the QM geometry in the mol2 measured with the same
 # cpptraj enumeration as the calculated side, so the two align one-for-one.
@@ -272,13 +311,15 @@ class AmberCalculator(Calculator):
     ff_type = AmberFF
     PRMTOP = os.path.join("calc", "prmtop")
     INPCRD = os.path.join("calc", "inpcrd")
-    MIN_CYCLES = (700, 5)   # maxcyc, ncyc for minimized ("...o") commands
+    MIN_CYCLES = (700, 5)   # maxcyc, ncyc for minimizations (ah, ageig)
+    MIN_DATA_MAXCYC = 20000  # maxcyc for MIN_DATA_COMMANDS
     SP_CYCLES = (0, 0)
     MAX_RESTARTS = 3
+    MAX_RMS = 1e-3           # kcal/mol/A; minimized data above it are not converged
 
     def __init__(self, work_dir, leap_input, commands, ff=None, invert=None,
                  prefix="amber", n_processes=1, runner=None, src_name=None,
-                 eigenvectors=None, epsilon=1.0):
+                 eigenvectors=None, epsilon=1.0, maxcyc=None):
         """
         Args:
             work_dir (str): directory holding the leap input, mol2 and frcmod.
@@ -302,6 +343,8 @@ class AmberCalculator(Calculator):
             epsilon (float): exterior dielectric constant of the Generalized
                 Born electrostatics in sander and nab; that of the QM
                 reference (1.0, gas phase, by default).
+            maxcyc (int, optional): sander minimization cycles; default
+                MIN_DATA_MAXCYC with MIN_DATA_COMMANDS, else MIN_CYCLES[0].
         """
         super(AmberCalculator, self).__init__(work_dir, commands, n_processes)
         unknown = [c for c in self.commands if c not in AMBER_COMMANDS]
@@ -319,6 +362,7 @@ class AmberCalculator(Calculator):
         self.prefix = prefix
         self.invert = invert
         self.epsilon = epsilon
+        self._maxcyc = maxcyc
         self.runner = runner
         self.src_name = src_name or self.leap_input.filename
         self.eigenvectors = None if eigenvectors is None else np.asarray(eigenvectors, dtype=float)
@@ -454,7 +498,8 @@ class AmberCalculator(Calculator):
         clone = AmberCalculator(work_dir, self.leap_input.filename, self.commands,
                                 invert=self.invert, prefix=self.prefix,
                                 runner=self.runner, src_name=self.src_name,
-                                eigenvectors=self.eigenvectors)
+                                eigenvectors=self.eigenvectors, epsilon=self.epsilon,
+                                maxcyc=self._maxcyc)
         if self.frcmod is not None:
             clone.frcmod = Frcmod(os.path.join(work_dir, self.frcmod.filename),
                                   force_field=self.frcmod.force_field,
@@ -485,9 +530,17 @@ class AmberCalculator(Calculator):
         The old ones are deleted first: a crashed sander run must leave no
         energy or coordinates of an earlier force field behind. A minimization
         restrains the fixed atoms (FXATM, co.FIXED_ATOMS) to their calc/inpcrd
-        positions, since the QM optimization held them in place too.
+        positions, since the QM optimization held them in place too. A
+        minimization is then checked (_check_minimization).
         """
-        maxcyc, ncyc = self.MIN_CYCLES if self.minimize else self.SP_CYCLES
+        if not self.minimize:
+            maxcyc, ncyc = self.SP_CYCLES
+        elif self._maxcyc is not None:
+            maxcyc, ncyc = self._maxcyc, self.MIN_CYCLES[1]
+        elif self.min_data:
+            maxcyc, ncyc = self.MIN_DATA_MAXCYC, self.MIN_CYCLES[1]
+        else:
+            maxcyc, ncyc = self.MIN_CYCLES
         restrained = sorted(co.FIXED_ATOMS) if self.minimize else None
         # The reference stays calc/inpcrd on a restart, so the fixed atoms
         # cannot creep from one run to the next.
@@ -498,15 +551,58 @@ class AmberCalculator(Calculator):
         self._remove(ene, rst)
         self._write(min_in, AmberUtilities.sander_min_input(maxcyc, ncyc, self.epsilon,
                                                             restrained))
-        self._run("sander -O -i {} -o {} -p {} -c {} -r {}{}".format(
+        status = self._run("sander -O -i {} -o {} -p {} -c {} -r {}{}".format(
             min_in, ene, self.PRMTOP, self.INPCRD, rst, ref))
         # sander sometimes asks to be restarted; continue from the restart file.
         for _ in range(self.MAX_RESTARTS):
             if not self._sander_wants_restart(ene):
                 break
             logger.warning("sander asked for a restart in {}; restarting.".format(ene))
-            self._run("sander -O -i {} -o {} -p {} -c {} -r {}{}".format(
+            status = self._run("sander -O -i {} -o {} -p {} -c {} -r {}{}".format(
                 min_in, ene, self.PRMTOP, rst, rst, ref))
+        if self.minimize:
+            self._check_minimization(status, maxcyc, ene, rst)
+
+    @property
+    def min_data(self):
+        """True when the data come from the minimized structure or energy."""
+        return any(c in MIN_DATA_COMMANDS for c in self.commands)
+
+    def _check_minimization(self, status, maxcyc, ene, rst):
+        """
+        Tier 1, every minimization: sander crashed or blew up when its last
+        run exited nonzero, left no restart file, printed a SANDER BOMB or
+        no FINAL RESULTS row, or a non-finite ENERGY, RMS or GMAX there
+        (NaN, Inf, Fortran's ***). With MIN_DATA_COMMANDS that raises
+        CalculationError, so that no blown-up structure or energy becomes
+        data; for ah/ageig, whose Hessian is taken at the mol2 geometry, it
+        is only logged. Tier 2, MIN_DATA_COMMANDS only: a warning when sander
+        stopped at maxcyc or above MAX_RMS.
+        """
+        bomb, capped, final = read_sander_final(self._path(ene))
+        problem = None
+        if bomb:
+            problem = "SANDER BOMB in {}".format(ene)
+        elif status:
+            problem = "exit status {}".format(status)
+        elif not os.path.isfile(self._path(rst)):
+            problem = "no restart file {}".format(rst)
+        elif final is None:
+            problem = "no FINAL RESULTS row in {}".format(ene)
+        elif not all(np.isfinite(final)):
+            problem = "ENERGY, RMS, GMAX = {} in {}".format(final, ene)
+        if problem:
+            message = "sander {}-step minimization crashed or blew up in {}: {}".format(
+                maxcyc, self.work_dir, problem)
+            logger.warning(message)
+            if self.min_data:
+                raise CalculationError(message)
+            return
+        if self.min_data and (capped or final[1] > self.MAX_RMS):
+            logger.warning("sander minimization in {} not converged: {} (RMS {:.4E}, "
+                           "limit {:.1E}); its minimized data are used anyway.".format(
+                               self.work_dir, "stopped at maxcyc {}".format(maxcyc)
+                               if capped else "RMS above the limit", final[1], self.MAX_RMS))
 
     def _sander_wants_restart(self, ene):
         path = self._path(ene)
